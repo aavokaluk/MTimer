@@ -1,12 +1,13 @@
 {
-    "minutes": 2227,
+    "minutes": 28,
     "button_sound": true,
     "timer_sound": true,
     "timer_sound_loop": false,
     "autostart": false,
     "note_opacity": 63,
-    "window_x": 334,
-    "window_y": 802,
+    "window_x": 244,
+    "window_y": 990,
+    "active_mode": 0,
     "note_background_opacity": 51,
     "note_text_opacity": 96,
     "note": "выыв вуывыва \nыцуцуц уц уц уцуц уцуцуцу "

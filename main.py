@@ -3,20 +3,27 @@ import ctypes
 from pathlib import Path
 import json
 import winreg
+import threading
 
 from PySide6.QtCore import (
     Qt,
     QTimer,
     QUrl,
     QPoint,
+    QPointF,
     QEvent,
+    QTime,
+    QElapsedTimer,
+    Signal,
 )
 from PySide6.QtGui import (
     QColor,
     QPainter,
+    QPen,
+    QBrush,
     QIcon,
     QFontMetrics,
-    QDesktopServices,
+    QPainterPath,
 )
 from PySide6.QtMultimedia import QSoundEffect
 from PySide6.QtWidgets import (
@@ -80,7 +87,7 @@ APP_NAME = "MTimer"
 
 
 # ============================================================
-# Размеры
+# Размеры и константы
 # ============================================================
 
 TIMER_WIDTH = 150
@@ -90,6 +97,10 @@ NOTE_MIN_WIDTH = 80
 NOTE_MAX_WIDTH = 350
 NOTE_HEIGHT = 30
 NOTE_MAX_LENGTH = 38
+
+MODE_TIMER = 0
+MODE_STOPWATCH = 1
+MODE_CLOCK = 2
 
 
 # ============================================================
@@ -105,6 +116,7 @@ DEFAULT_CONFIG = {
     "note_opacity": 95,
     "window_x": None,
     "window_y": None,
+    "active_mode": MODE_TIMER,
 }
 
 
@@ -138,6 +150,13 @@ def load_config():
         config["note_opacity"] = 95
 
     try:
+        config["active_mode"] = int(config.get("active_mode", MODE_TIMER))
+        if config["active_mode"] not in (MODE_TIMER, MODE_STOPWATCH, MODE_CLOCK):
+            config["active_mode"] = MODE_TIMER
+    except Exception:
+        config["active_mode"] = MODE_TIMER
+
+    try:
         if config.get("window_x") is not None:
             config["window_x"] = int(config["window_x"])
     except Exception:
@@ -152,12 +171,40 @@ def load_config():
     return config
 
 
-def save_config(config):
+_config_write_lock = threading.Lock()
+
+
+def _write_config_to_disk(config_data: dict):
+    """Фоновая потокобезопасная запись конфигурации на диск с защитой от сбоев"""
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as file:
-            json.dump(config, file, indent=4, ensure_ascii=False)
+        with _config_write_lock:
+            temp_file = CONFIG_FILE.with_suffix(".tmp")
+            with open(temp_file, "w", encoding="utf-8") as file:
+                json.dump(config_data, file, indent=4, ensure_ascii=False)
+            try:
+                temp_file.replace(CONFIG_FILE)
+            except Exception:
+                with open(CONFIG_FILE, "w", encoding="utf-8") as file:
+                    json.dump(config_data, file, indent=4, ensure_ascii=False)
+                if temp_file.exists():
+                    try:
+                        temp_file.unlink()
+                    except Exception:
+                        pass
     except Exception:
+        # Ошибки диска (HDD задержки, права доступа) не должны приводить к сбою приложения
         pass
+
+
+def save_config(config: dict):
+    """Асинхронное сохранение конфигурации в фоновом daemon-потоке без блокировки GUI"""
+    if config is None:
+        return
+    # Снимаем моментальный снимок данных в памяти (главный поток)
+    config_snapshot = dict(config)
+    # Сбрасываем на диск в отдельном фоновом потоке
+    worker = threading.Thread(target=_write_config_to_disk, args=(config_snapshot,), daemon=True)
+    worker.start()
 
 
 # ============================================================
@@ -196,6 +243,274 @@ def set_autostart(enabled):
         return True
     except Exception:
         return False
+
+
+# ============================================================
+# Chevron Button (Кнопка-стрелочка переключения режимов)
+# ============================================================
+
+class ChevronButton(QPushButton):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.is_open = False
+        self.setFixedSize(18, 10)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Switch mode")
+
+    def set_open(self, is_open: bool):
+        if self.is_open != is_open:
+            self.is_open = is_open
+            self.update()
+
+    def setEnabled(self, enabled: bool):
+        super().setEnabled(enabled)
+        if not enabled:
+            self.setCursor(Qt.ForbiddenCursor)
+        else:
+            self.setCursor(Qt.PointingHandCursor)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        w = self.width()
+        h = self.height()
+        cx = w / 2.0
+        cy = h / 2.0
+
+        if not self.isEnabled():
+            color = QColor(100, 105, 115, 80)
+        elif self.underMouse() or self.is_open:
+            color = QColor(255, 255, 255, 255)
+            # Легкая подсветка фона при наведении/открытии
+            painter.setBrush(QColor(255, 255, 255, 16))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(1, 1, w - 2, h - 2, 2, 2)
+        else:
+            color = QColor(170, 178, 188, 170)
+
+        painter.setPen(QPen(color, 1.25, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+
+        if not self.is_open:
+            # Стрелочка вверх (∧)
+            painter.drawLine(QPointF(cx - 3.5, cy + 1.2), QPointF(cx, cy - 1.8))
+            painter.drawLine(QPointF(cx, cy - 1.8), QPointF(cx + 3.5, cy + 1.2))
+        else:
+            # Стрелочка вниз (∨)
+            painter.drawLine(QPointF(cx - 3.5, cy - 1.8), QPointF(cx, cy + 1.2))
+            painter.drawLine(QPointF(cx, cy + 1.2), QPointF(cx + 3.5, cy - 1.8))
+
+
+# ============================================================
+# Mode Popup (Всплывающее меню переключения режимов)
+# ============================================================
+
+POPUP_WIDTH = 76
+POPUP_HEIGHT = 26
+
+class ModePopup(QWidget):
+    def __init__(self, owner):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.owner = owner
+        self.hover_mode = -1
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(POPUP_WIDTH, POPUP_HEIGHT)
+
+        # Таймер автозакрытия при уходе мыши (1.2 сек)
+        self.leave_timer = QTimer(self)
+        self.leave_timer.setSingleShot(True)
+        self.leave_timer.setInterval(1200)
+        self.leave_timer.timeout.connect(self.on_leave_timeout)
+
+        # Таймер общего таймаута неактивности (4.5 сек)
+        self.inactivity_timer = QTimer(self)
+        self.inactivity_timer.setSingleShot(True)
+        self.inactivity_timer.setInterval(4500)
+        self.inactivity_timer.timeout.connect(self.on_inactivity_timeout)
+
+        self.hide()
+
+    def update_position(self):
+        if self.owner is None:
+            return
+        timer_geometry = self.owner.frameGeometry()
+        x = timer_geometry.center().x() - self.width() // 2 - 10
+        y = timer_geometry.top() - self.height() - 4
+        self.move(x, y)
+
+    def show_popup(self):
+        self.update_position()
+        self.show()
+        self.raise_()
+        self.inactivity_timer.start()
+        self.leave_timer.stop()
+        self.update()
+
+    def hide_popup(self):
+        self.leave_timer.stop()
+        self.inactivity_timer.stop()
+        self.hover_mode = -1
+        self.hide()
+
+    def on_leave_timeout(self):
+        if self.isVisible():
+            self.owner.hide_mode_popup()
+
+    def on_inactivity_timeout(self):
+        if self.isVisible():
+            self.owner.hide_mode_popup()
+
+    def enterEvent(self, event):
+        self.leave_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self.isVisible():
+            self.leave_timer.start()
+        self.hover_mode = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self.inactivity_timer.start(4500)
+        padding = 4
+        inner_w = self.width() - padding * 2
+        seg_w = inner_w / 3.0
+        rel_x = event.position().x() - padding
+
+        if 0 <= rel_x < inner_w and 3 <= event.position().y() <= self.height() - 3:
+            idx = int(rel_x // seg_w)
+            if self.hover_mode != idx:
+                self.hover_mode = idx
+                self.update()
+        else:
+            if self.hover_mode != -1:
+                self.hover_mode = -1
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            padding = 4
+            inner_w = self.width() - padding * 2
+            seg_w = inner_w / 3.0
+            rel_x = event.position().x() - padding
+
+            if 0 <= rel_x < inner_w and 2 <= event.position().y() <= self.height() - 2:
+                idx = int(rel_x // seg_w)
+                if 0 <= idx < 3:
+                    self.owner.switch_mode_from_user(idx)
+                    self.owner.hide_mode_popup()
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        w = self.width()
+        h = self.height()
+
+        # 1. Тень капсулы (4 слоя)
+        for i in range(4):
+            shadow_alpha = 18 - i * 4
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QColor(0, 0, 0, max(shadow_alpha, 2)))
+            painter.drawRoundedRect(i, i, w - 1 - i * 2, h - 1 - i * 2, 8, 8)
+
+        # 2. Фон и рамка
+        painter.setBrush(QColor(21, 25, 30, 245))
+        painter.setPen(QColor(60, 67, 75, 255))
+        painter.drawRoundedRect(1, 1, w - 3, h - 3, 8, 8)
+
+        # 3. Сегменты табов внутри
+        padding = 4.0
+        inner_x = padding
+        inner_y = 3.0
+        inner_w = w - padding * 2
+        inner_h = h - 6.0
+        seg_w = inner_w / 3.0
+        active_mode = self.owner.active_mode
+
+        for idx in range(3):
+            seg_x = inner_x + idx * seg_w
+            is_active = (idx == active_mode)
+            is_hover = (idx == self.hover_mode and not is_active)
+
+            # Подсветка сегмента
+            if is_active or is_hover:
+                seg_path = QPainterPath()
+                radius = 5.0
+                if idx == 0:
+                    seg_path.moveTo(seg_x + radius, inner_y)
+                    seg_path.lineTo(seg_x + seg_w, inner_y)
+                    seg_path.lineTo(seg_x + seg_w, inner_y + inner_h)
+                    seg_path.lineTo(seg_x + radius, inner_y + inner_h)
+                    seg_path.quadTo(seg_x, inner_y + inner_h, seg_x, inner_y + inner_h - radius)
+                    seg_path.lineTo(seg_x, inner_y + radius)
+                    seg_path.quadTo(seg_x, inner_y, seg_x + radius, inner_y)
+                elif idx == 2:
+                    seg_path.moveTo(seg_x, inner_y)
+                    seg_path.lineTo(seg_x + seg_w - radius, inner_y)
+                    seg_path.quadTo(seg_x + seg_w, inner_y, seg_x + seg_w, inner_y + radius)
+                    seg_path.lineTo(seg_x + seg_w, inner_y + inner_h - radius)
+                    seg_path.quadTo(seg_x + seg_w, inner_y + inner_h, seg_x + seg_w - radius, inner_y + inner_h)
+                    seg_path.lineTo(seg_x, inner_y + inner_h)
+                    seg_path.closeSubpath()
+                else:
+                    seg_path.addRect(seg_x, inner_y, seg_w, inner_h)
+
+                fill_color = QColor(46, 55, 66, 240) if is_active else QColor(255, 255, 255, 20)
+                painter.fillPath(seg_path, fill_color)
+
+            # Разделители 1px
+            if idx > 0:
+                painter.setPen(QPen(QColor(58, 66, 78, 180), 1.0))
+                painter.drawLine(QPointF(seg_x, inner_y + 2.0), QPointF(seg_x, inner_y + inner_h - 2.0))
+
+            # Иконка
+            icon_color = QColor(255, 255, 255, 255) if is_active else (
+                QColor(230, 236, 242, 230) if is_hover else QColor(150, 158, 168, 170)
+            )
+            painter.setPen(QPen(icon_color, 1.25))
+            painter.setBrush(Qt.NoBrush)
+
+            cx = seg_x + seg_w / 2.0
+            cy = inner_y + inner_h / 2.0 - 0.5
+
+            if idx == MODE_TIMER:
+                # Векторные песочные часы
+                painter.drawLine(QPointF(cx - 3.5, cy - 3.5), QPointF(cx + 3.5, cy - 3.5))
+                painter.drawLine(QPointF(cx - 3.5, cy + 3.5), QPointF(cx + 3.5, cy + 3.5))
+                painter.drawLine(QPointF(cx - 3.2, cy - 3.5), QPointF(cx + 3.2, cy + 3.5))
+                painter.drawLine(QPointF(cx + 3.2, cy - 3.5), QPointF(cx - 3.2, cy + 3.5))
+
+            elif idx == MODE_STOPWATCH:
+                # Векторный секундомер
+                r = 3.6
+                painter.drawEllipse(QPointF(cx, cy + 0.4), r, r)
+                painter.drawLine(QPointF(cx, cy + 0.4 - r), QPointF(cx, cy - 4.2))
+                painter.drawLine(QPointF(cx - 1.4, cy - 4.2), QPointF(cx + 1.4, cy - 4.2))
+                painter.drawLine(QPointF(cx, cy + 0.4), QPointF(cx + 1.5, cy - 1.1))
+
+            elif idx == MODE_CLOCK:
+                # Векторный циферблат
+                r = 4.0
+                painter.drawEllipse(QPointF(cx, cy), r, r)
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy - 2.5))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx + 2.0, cy))
+
+            # Акцентная светлая полоска снизу 2px
+            if is_active:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(245, 248, 250, 255))
+                bar_w = 12.0
+                bar_x = seg_x + (seg_w - bar_w) / 2.0
+                painter.drawRoundedRect(bar_x, inner_y + inner_h - 2.0, bar_w, 1.5, 0.75, 0.75)
 
 
 # ============================================================
@@ -619,6 +934,7 @@ class MTimer(QWidget):
         self.timer_sound_loop = bool(self.config["timer_sound_loop"])
         self.autostart_enabled = bool(self.config["autostart"])
         self.note_opacity = int(self.config["note_opacity"])
+        self.active_mode = int(self.config.get("active_mode", MODE_TIMER))
 
         real_autostart = is_autostart_enabled()
         if real_autostart != self.autostart_enabled:
@@ -637,24 +953,44 @@ class MTimer(QWidget):
 
         self.setFixedSize(TIMER_WIDTH, TIMER_HEIGHT)
 
+        # ------------------ Режим Таймера (Mode 0) ------------------
         self.editing = False
         self.remaining_seconds = self.minutes * 60
         self.running = False
         self.paused = False
         self.finished = False
 
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self.tick)
+
+        # ----------------- Режим Секундомера (Mode 1) ---------------
+        self.sw_elapsed_timer = QElapsedTimer()
+        self.sw_accumulated_ms = 0
+        self.sw_running = False
+        self.sw_paused = False
+
+        self.sw_update_timer = QTimer(self)
+        self.sw_update_timer.setInterval(50)
+        self.sw_update_timer.timeout.connect(self.sw_tick)
+
+        # ------------------- Режим Часов (Mode 2) -------------------
+        self.clock_timer = QTimer(self)
+        self.clock_timer.setInterval(1000)
+        self.clock_timer.timeout.connect(self.clock_tick)
+
+        # -------------------------- Заметки -------------------------
         self.note_visible = False
         self.note_editing = False
         self.note_text = ""
         self.note_window = NoteWindow(self)
 
-        self.timer = QTimer(self)
-        self.timer.setInterval(1000)
-        self.timer.timeout.connect(self.tick)
+        # Всплывающее меню режимов (Pop-up Bar)
+        self.mode_popup = ModePopup(self)
 
         self.position_timer = QTimer(self)
         self.position_timer.setInterval(50)
-        self.position_timer.timeout.connect(self.update_note_position)
+        self.position_timer.timeout.connect(self.on_position_timer_tick)
 
         # Отложенное сохранение настроек без фризов UI
         self.save_config_timer = QTimer(self)
@@ -662,6 +998,7 @@ class MTimer(QWidget):
         self.save_config_timer.setInterval(500)
         self.save_config_timer.timeout.connect(lambda: save_config(self.config))
 
+        # -------------------------- Звуки ---------------------------
         self.click_sound = QSoundEffect(self)
         self.click_sound.setVolume(0.35)
         if CLICK_SOUND.exists():
@@ -677,18 +1014,29 @@ class MTimer(QWidget):
         self.done_sound_loop_timer.setSingleShot(True)
         self.done_sound_loop_timer.timeout.connect(self.restart_done_sound)
 
-        # Time label (Верхний ярус)
-        self.time_label = QLabel(self)
-        self.time_label.setStyleSheet("""
+        # ============================================================
+        # UI ЭЛЕМЕНТЫ (Zero-Jump Layout)
+        # ============================================================
+
+        # 1. Top Bar: Кнопка-шеврон (▲/▼)
+        self.chevron_btn = ChevronButton(self)
+        self.chevron_btn.clicked.connect(self.toggle_mode_popup)
+
+        # 2. Общий стиль для цифр всех 3-х режимов
+        DIGIT_STYLE = """
             QLabel {
                 color: #F0F2F4;
                 font-size: 13px;
                 font-weight: 700;
                 background: transparent;
             }
-        """)
+        """
 
-        # Time edit
+        # Таймер: Лейбл и Поле ввода
+        self.time_label = QLabel(self)
+        self.time_label.setStyleSheet(DIGIT_STYLE)
+        self.time_label.setFixedHeight(15)
+
         self.time_edit = QLineEdit(self)
         self.time_edit.setAlignment(Qt.AlignCenter)
         self.time_edit.setPlaceholderText("min")
@@ -702,30 +1050,9 @@ class MTimer(QWidget):
                 padding: 0px;
             }
         """)
-        self.time_edit.setFixedSize(54, 18)
+        self.time_edit.setFixedSize(54, 15)
         self.time_edit.hide()
         self.time_edit.returnPressed.connect(self.confirm_edit)
-
-        # Note button
-        self.note_button = QPushButton("📄", self)
-        self.note_button.setFixedSize(18, 18)
-        self.note_button.setToolTip("Note")
-        self.note_button.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                border: none;
-                color: rgba(220, 225, 230, 190);
-                font-size: 12px;
-                padding: 0px;
-            }
-            QPushButton:hover {
-                color: rgba(255, 255, 255, 255);
-            }
-            QPushButton:pressed {
-                color: white;
-            }
-        """)
-        self.note_button.clicked.connect(self.toggle_note)
 
         # Quick Adjust Buttons: '-' и '+' (Нижний ярус)
         quick_btn_style = """
@@ -767,6 +1094,40 @@ class MTimer(QWidget):
         self.add_button.setStyleSheet(quick_btn_style)
         self.add_button.clicked.connect(lambda: self.adjust_time(1, 5))
 
+        # Секундомер: Лейбл
+        self.sw_label = QLabel("00:00.0", self)
+        self.sw_label.setStyleSheet(DIGIT_STYLE)
+        self.sw_label.setFixedHeight(15)
+        self.sw_label.hide()
+
+        # Часы: Лейбл
+        self.clock_label = QLabel(self)
+        self.clock_label.setStyleSheet(DIGIT_STYLE)
+        self.clock_label.setFixedHeight(15)
+        self.clock_label.hide()
+
+        # 3. Боковые элементы
+        # Note button (слева во всех режимах)
+        self.note_button = QPushButton("📄", self)
+        self.note_button.setFixedSize(18, 18)
+        self.note_button.setToolTip("Note")
+        self.note_button.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                color: rgba(220, 225, 230, 190);
+                font-size: 12px;
+                padding: 0px;
+            }
+            QPushButton:hover {
+                color: rgba(255, 255, 255, 255);
+            }
+            QPushButton:pressed {
+                color: white;
+            }
+        """)
+        self.note_button.clicked.connect(self.toggle_note)
+
         # Action button (Play / Pause / Confirm)
         self.action_button = ActionButton(self)
         self.action_button.setText("▶")
@@ -793,7 +1154,7 @@ class MTimer(QWidget):
                 color: rgba(120, 125, 130, 80);
             }
         """)
-        self.stop_button.clicked.connect(self.stop_and_reset)
+        self.stop_button.clicked.connect(self.stop_clicked)
         self.stop_button.hide()
 
         # Close button
@@ -820,12 +1181,132 @@ class MTimer(QWidget):
         """)
         self.close_button.clicked.connect(self.close_or_cancel)
 
+        # Инициализация режимов и времени
         self.update_time_display()
-        self.update_layout()
+        self.clock_tick()
+        self.set_mode(self.active_mode, play_sound=False)
         self.restore_window_position()
 
     # ========================================================
-    # Quick Adjust Control
+    # Управление всплывающим меню и блокировками
+    # ========================================================
+
+    def is_mode_switch_locked(self) -> bool:
+        """Переключение заблокировано, если запущен отсчет таймера или секундомера"""
+        return self.running or self.sw_running
+
+    def update_mode_tabs_state(self):
+        locked = self.is_mode_switch_locked()
+        self.chevron_btn.setEnabled(not locked)
+        if locked and self.mode_popup.isVisible():
+            self.hide_mode_popup()
+
+    def toggle_mode_popup(self):
+        if self.is_mode_switch_locked():
+            return
+        self.play_click()
+        if self.mode_popup.isVisible():
+            self.hide_mode_popup()
+        else:
+            self.show_mode_popup()
+
+    def show_mode_popup(self):
+        if self.is_mode_switch_locked():
+            return
+        self.mode_popup.show_popup()
+        self.chevron_btn.set_open(True)
+        self.position_timer.start()
+
+    def hide_mode_popup(self):
+        self.mode_popup.hide_popup()
+        self.chevron_btn.set_open(False)
+
+    def switch_mode_from_user(self, mode_idx: int):
+        if self.is_mode_switch_locked() or self.active_mode == mode_idx:
+            return
+        self.play_click()
+        self.set_mode(mode_idx)
+
+    def set_mode(self, mode_idx: int, play_sound: bool = True):
+        if self.is_mode_switch_locked():
+            return
+
+        self.active_mode = mode_idx
+        self.config["active_mode"] = self.active_mode
+        self.save_config_timer.start()
+
+        self.update_mode_tabs_state()
+
+        if mode_idx == MODE_TIMER:
+            self.time_label.setVisible(not self.editing)
+            self.time_edit.setVisible(self.editing)
+            self.sub_button.show()
+            self.add_button.show()
+            self.sw_label.hide()
+            self.clock_label.hide()
+            self.action_button.show()
+            self.action_button.setPauseMode(self.running)
+            if self.finished:
+                self.action_button.setText("↻")
+            elif self.editing:
+                self.action_button.setText("✓")
+            elif not self.running:
+                self.action_button.setText("▶")
+            self.stop_button.setVisible(self.paused)
+            self.clock_timer.stop()
+            self.update_time_display()
+
+        elif mode_idx == MODE_STOPWATCH:
+            self.time_label.hide()
+            self.time_edit.hide()
+            self.sub_button.hide()
+            self.add_button.hide()
+            self.sw_label.show()
+            self.clock_label.hide()
+            self.action_button.show()
+            self.action_button.setPauseMode(self.sw_running)
+            if not self.sw_running:
+                self.action_button.setText("▶")
+            self.stop_button.setVisible(self.sw_paused and self.sw_accumulated_ms > 0)
+            self.clock_timer.stop()
+
+        elif mode_idx == MODE_CLOCK:
+            self.time_label.hide()
+            self.time_edit.hide()
+            self.sub_button.hide()
+            self.add_button.hide()
+            self.sw_label.hide()
+            self.clock_label.show()
+            self.action_button.hide()
+            self.stop_button.hide()
+            self.clock_tick()
+            if not self.clock_timer.isActive():
+                self.clock_timer.start()
+
+        self.update_layout()
+
+    def wheelEvent(self, event):
+        """Прокрутка колесика мыши над виджетом переключает режимы 0 ↔ 1 ↔ 2"""
+        if self.is_mode_switch_locked():
+            event.ignore()
+            return
+
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+
+        if delta > 0:
+            next_mode = (self.active_mode - 1) % 3
+        else:
+            next_mode = (self.active_mode + 1) % 3
+
+        self.play_click()
+        self.set_mode(next_mode)
+        event.accept()
+
+    # ========================================================
+    # Quick Adjust Control (Таймер)
     # ========================================================
 
     def set_adjust_buttons_enabled(self, enabled: bool):
@@ -833,7 +1314,7 @@ class MTimer(QWidget):
         self.add_button.setEnabled(enabled)
 
     def adjust_time(self, default_step_min: int, fast_step_min: int):
-        if self.editing or self.running:
+        if self.editing or self.running or self.active_mode != MODE_TIMER:
             return
 
         self.play_click()
@@ -895,8 +1376,13 @@ class MTimer(QWidget):
             return
         self.note_window.update_position()
 
+    def on_position_timer_tick(self):
+        self.update_note_position()
+        if self.mode_popup.isVisible():
+            self.mode_popup.update_position()
+
     # ========================================================
-    # Sounds (Исправлены зависания WASAPI)
+    # Sounds
     # ========================================================
 
     def play_click(self):
@@ -933,35 +1419,51 @@ class MTimer(QWidget):
             self.done_sound.stop()
 
     # ========================================================
-    # Layout
+    # Zero-Jump Layout (Фиксированная координатная сетка)
     # ========================================================
 
     def update_layout(self):
         width = TIMER_WIDTH
         center_y = TIMER_HEIGHT // 2
 
-        # 1. Боковые кнопки
+        # 1. Боковые кнопки (всегда на одном месте)
         self.note_button.move(6, center_y - self.note_button.height() // 2)
         self.action_button.move(width - 46, center_y - self.action_button.height() // 2)
         self.stop_button.move(width - 30, center_y - self.stop_button.height() // 2)
         self.close_button.move(width - 23, 0)
 
         CENTER_OFFSET = 10
+        DIGIT_Y = 12  # Единая строго зафиксированная базовая линия цифр (поднята для зазора с кнопками +/-)
 
-        # 2. Цифры таймера (верхний ярус)
-        self.time_label.adjustSize()
-        label_x = (width - self.time_label.width()) // 2 - CENTER_OFFSET
-        self.time_label.move(label_x, 7)
-        self.time_edit.move((width - self.time_edit.width()) // 2 - CENTER_OFFSET, 5)
+        # 2. Top Bar: Кнопка-шеврон (по центру верхнего яруса)
+        chevron_w = self.chevron_btn.width()
+        chevron_x = (width - chevron_w) // 2 - CENTER_OFFSET
+        self.chevron_btn.move(chevron_x, 1)
 
-        # 3. Кнопки '-' и '+' (нижний ярус)
-        btn_y = 28
-        spacing = 6
-        total_btns_width = self.sub_button.width() + spacing + self.add_button.width()
-        start_x = (width - total_btns_width) // 2 - CENTER_OFFSET
+        # 3. Цифры времени (Zero-Jump: Y всегда строго 15 во всех трех режимах!)
+        if self.active_mode == MODE_TIMER:
+            self.time_label.adjustSize()
+            lbl_x = (width - self.time_label.width()) // 2 - CENTER_OFFSET
+            self.time_label.move(lbl_x, DIGIT_Y)
+            self.time_edit.move((width - self.time_edit.width()) // 2 - CENTER_OFFSET, DIGIT_Y - 1)
 
-        self.sub_button.move(start_x, btn_y)
-        self.add_button.move(start_x + self.sub_button.width() + spacing, btn_y)
+            # Кнопки '-' и '+' (нижний ярус, Y=28)
+            btn_y = 28
+            spacing = 6
+            total_btns_w = self.sub_button.width() + spacing + self.add_button.width()
+            start_btns_x = (width - total_btns_w) // 2 - CENTER_OFFSET
+            self.sub_button.move(start_btns_x, btn_y)
+            self.add_button.move(start_btns_x + self.sub_button.width() + spacing, btn_y)
+
+        elif self.active_mode == MODE_STOPWATCH:
+            self.sw_label.adjustSize()
+            lbl_x = (width - self.sw_label.width()) // 2 - CENTER_OFFSET
+            self.sw_label.move(lbl_x, DIGIT_Y)
+
+        elif self.active_mode == MODE_CLOCK:
+            self.clock_label.adjustSize()
+            lbl_x = (width - self.clock_label.width()) // 2 - CENTER_OFFSET
+            self.clock_label.move(lbl_x, DIGIT_Y)
 
     # ========================================================
     # Main button & Control
@@ -969,19 +1471,38 @@ class MTimer(QWidget):
 
     def action_clicked(self):
         self.play_click()
-        if self.editing:
-            self.confirm_edit()
-            return
-        if self.finished:
-            self.reset_finished_timer()
-            return
-        if self.running:
-            self.pause_timer()
-            return
-        if self.paused:
-            self.resume_timer()
-            return
-        self.start_timer()
+
+        if self.active_mode == MODE_TIMER:
+            if self.editing:
+                self.confirm_edit()
+                return
+            if self.finished:
+                self.reset_finished_timer()
+                return
+            if self.running:
+                self.pause_timer()
+                return
+            if self.paused:
+                self.resume_timer()
+                return
+            self.start_timer()
+
+        elif self.active_mode == MODE_STOPWATCH:
+            if self.sw_running:
+                self.sw_pause()
+            else:
+                self.sw_start()
+
+    def stop_clicked(self):
+        self.play_click()
+        if self.active_mode == MODE_TIMER:
+            self.stop_and_reset()
+        elif self.active_mode == MODE_STOPWATCH:
+            self.sw_reset()
+
+    # ========================================================
+    # Таймер (Движок)
+    # ========================================================
 
     def start_timer(self):
         if self.remaining_seconds <= 0:
@@ -993,6 +1514,7 @@ class MTimer(QWidget):
         self.timer.start()
 
         self.set_adjust_buttons_enabled(False)
+        self.update_mode_tabs_state()
 
         self.action_button.setPauseMode(True)
         self.stop_button.hide()
@@ -1007,8 +1529,8 @@ class MTimer(QWidget):
         self.paused = True
         self.timer.stop()
 
-        # Разрешаем корректировку времени при остановке
         self.set_adjust_buttons_enabled(True)
+        self.update_mode_tabs_state()
 
         self.action_button.setPauseMode(False)
         self.action_button.setText("▶")
@@ -1025,6 +1547,7 @@ class MTimer(QWidget):
         self.timer.start()
 
         self.set_adjust_buttons_enabled(False)
+        self.update_mode_tabs_state()
 
         self.action_button.setPauseMode(True)
         self.stop_button.setEnabled(False)
@@ -1035,7 +1558,6 @@ class MTimer(QWidget):
     def stop_and_reset(self):
         if self.running:
             return
-        self.play_click()
         self.stop_done_sound()
         self.timer.stop()
         self.running = False
@@ -1044,6 +1566,7 @@ class MTimer(QWidget):
         self.remaining_seconds = self.minutes * 60
 
         self.set_adjust_buttons_enabled(True)
+        self.update_mode_tabs_state()
 
         self.action_button.setPauseMode(False)
         self.action_button.setText("▶")
@@ -1063,6 +1586,7 @@ class MTimer(QWidget):
         self.remaining_seconds = self.minutes * 60
 
         self.set_adjust_buttons_enabled(True)
+        self.update_mode_tabs_state()
 
         self.action_button.setPauseMode(False)
         self.action_button.setText("▶")
@@ -1090,6 +1614,7 @@ class MTimer(QWidget):
         self.timer.stop()
 
         self.set_adjust_buttons_enabled(True)
+        self.update_mode_tabs_state()
 
         self.stop_button.hide()
         self.stop_button.setEnabled(False)
@@ -1113,7 +1638,6 @@ class MTimer(QWidget):
             text = f"{minutes}:{seconds:02d}"
 
         self.time_label.setText(text)
-        self.time_label.adjustSize()
         self.update_layout()
 
     def update_time_display(self):
@@ -1127,11 +1651,10 @@ class MTimer(QWidget):
             text = f"{minutes}:00"
 
         self.time_label.setText(text)
-        self.time_label.adjustSize()
         self.update_layout()
 
     def start_editing(self):
-        if self.editing or self.running or self.paused or self.finished:
+        if self.editing or self.running or self.paused or self.finished or self.active_mode != MODE_TIMER:
             return
         self.play_click()
         self.editing = True
@@ -1171,6 +1694,7 @@ class MTimer(QWidget):
         self.time_label.show()
 
         self.set_adjust_buttons_enabled(True)
+        self.update_mode_tabs_state()
 
         self.action_button.setPauseMode(False)
         self.action_button.setText("▶")
@@ -1181,8 +1705,91 @@ class MTimer(QWidget):
         self.update_time_display()
         self.update_layout()
 
+    # ========================================================
+    # Секундомер (Движок QElapsedTimer)
+    # ========================================================
+
+    def format_sw_time(self, ms: int) -> str:
+        total_tenths = ms // 100
+        tenths = total_tenths % 10
+        total_seconds = ms // 1000
+        seconds = total_seconds % 60
+        total_minutes = total_seconds // 60
+        minutes = total_minutes % 60
+        hours = total_minutes // 60
+
+        if hours > 0:
+            return f"{hours}:{minutes:02d}:{seconds:02d}.{tenths}"
+        return f"{minutes:02d}:{seconds:02d}.{tenths}"
+
+    def sw_tick(self):
+        if not self.sw_running:
+            return
+        current_ms = self.sw_accumulated_ms + self.sw_elapsed_timer.elapsed()
+        self.sw_label.setText(self.format_sw_time(current_ms))
+        self.update_layout()
+
+    def sw_start(self):
+        self.sw_running = True
+        self.sw_paused = False
+        self.sw_elapsed_timer.start()
+        self.sw_update_timer.start()
+
+        self.update_mode_tabs_state()
+        self.action_button.setPauseMode(True)
+        self.stop_button.hide()
+        self.stop_button.setEnabled(False)
+        self.close_button.setEnabled(False)
+        self.update_layout()
+
+    def sw_pause(self):
+        if not self.sw_running:
+            return
+        self.sw_accumulated_ms += self.sw_elapsed_timer.elapsed()
+        self.sw_running = False
+        self.sw_paused = True
+        self.sw_update_timer.stop()
+
+        self.sw_label.setText(self.format_sw_time(self.sw_accumulated_ms))
+        self.update_mode_tabs_state()
+
+        self.action_button.setPauseMode(False)
+        self.action_button.setText("▶")
+        self.stop_button.setEnabled(True)
+        self.stop_button.show()
+        self.close_button.setEnabled(True)
+        self.update_layout()
+
+    def sw_reset(self):
+        self.sw_running = False
+        self.sw_paused = False
+        self.sw_update_timer.stop()
+        self.sw_accumulated_ms = 0
+
+        self.sw_label.setText("00:00.0")
+        self.update_mode_tabs_state()
+
+        self.action_button.setPauseMode(False)
+        self.action_button.setText("▶")
+        self.stop_button.hide()
+        self.stop_button.setEnabled(False)
+        self.close_button.setEnabled(True)
+        self.update_layout()
+
+    # ========================================================
+    # Часы (Движок QTime)
+    # ========================================================
+
+    def clock_tick(self):
+        self.clock_label.setText(QTime.currentTime().toString("hh:mm:ss"))
+        self.update_layout()
+
+    # ========================================================
+    # Закрытие и события окна
+    # ========================================================
+
     def close_or_cancel(self):
-        if self.running:
+        if self.is_mode_switch_locked():
             return
         self.play_click()
         if self.editing:
@@ -1201,18 +1808,59 @@ class MTimer(QWidget):
 
         self.stop_done_sound()
         self.timer.stop()
+        self.sw_update_timer.stop()
+        self.clock_timer.stop()
         self.hide_note()
-        self.save_window_position()
+        self.hide_mode_popup()
+        self.save_window_position(immediate=True)
         QApplication.quit()
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() != Qt.LeftButton or self.running or self.paused or self.finished:
+        if event.button() != Qt.LeftButton or self.active_mode != MODE_TIMER:
+            return
+        if self.running or self.paused or self.finished:
             return
         if self.time_label.geometry().contains(event.position().toPoint()):
             self.start_editing()
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            # Закрыть меню режимов при клике на основное окно
+            if self.mode_popup.isVisible():
+                self.hide_mode_popup()
+
+            # Клик по времени секундомера в паузе для сброса
+            if self.active_mode == MODE_STOPWATCH and self.sw_paused:
+                if self.sw_label.geometry().contains(event.position().toPoint()):
+                    self.play_click()
+                    self.sw_reset()
+                    event.accept()
+                    return
+
+            self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton and self.drag_position is not None:
+            new_pos = event.globalPosition().toPoint() - self.drag_position
+            geometry = self.get_work_area_for_window()
+            if geometry is not None:
+                x = max(geometry.left(), min(new_pos.x(), geometry.right() - self.width() + 1))
+                y = max(geometry.top(), min(new_pos.y(), geometry.bottom() - self.height() + 1))
+                new_pos = QPoint(x, y)
+            self.move(new_pos)
+            self.on_position_timer_tick()
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_position = None
+            self.save_window_position(immediate=False)
+            self.on_position_timer_tick()
+            event.accept()
+
     def contextMenuEvent(self, event):
-        if self.running:
+        if self.is_mode_switch_locked():
             event.accept()
             return
 
@@ -1244,7 +1892,7 @@ class MTimer(QWidget):
             self.open_settings()
 
     def open_settings(self):
-        if self.running:
+        if self.is_mode_switch_locked():
             return
 
         dialog = SettingsDialog(
@@ -1276,6 +1924,7 @@ class MTimer(QWidget):
         self.config["timer_sound_loop"] = self.timer_sound_loop
         self.config["autostart"] = self.autostart_enabled
         self.config["note_opacity"] = self.note_opacity
+        self.config["active_mode"] = self.active_mode
         save_config(self.config)
 
         self.note_window.update_opacity()
@@ -1302,10 +1951,13 @@ class MTimer(QWidget):
         y = geometry.top() + (geometry.height() - self.height()) // 2
         self.move(x, y)
 
-    def save_window_position(self):
+    def save_window_position(self, immediate: bool = False):
         self.config["window_x"] = self.x()
         self.config["window_y"] = self.y()
-        save_config(self.config)
+        if immediate:
+            save_config(self.config)
+        else:
+            self.save_config_timer.start()
 
     def get_work_area_for_window(self):
         screen = self.screen() or QApplication.primaryScreen()
@@ -1319,30 +1971,6 @@ class MTimer(QWidget):
         y = max(geometry.top(), min(self.y(), geometry.bottom() - self.height() + 1))
         if x != self.x() or y != self.y():
             self.move(x, y)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.LeftButton and self.drag_position is not None:
-            new_pos = event.globalPosition().toPoint() - self.drag_position
-            geometry = self.get_work_area_for_window()
-            if geometry is not None:
-                x = max(geometry.left(), min(new_pos.x(), geometry.right() - self.width() + 1))
-                y = max(geometry.top(), min(new_pos.y(), geometry.bottom() - self.height() + 1))
-                new_pos = QPoint(x, y)
-            self.move(new_pos)
-            self.update_note_position()
-            event.accept()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.drag_position = None
-            self.save_window_position()
-            self.update_note_position()
-            event.accept()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1363,80 +1991,78 @@ class MTimer(QWidget):
 
 
 # ============================================================
-# Single Instance Check
-# ============================================================
-
-MUTEX_NAME = "MTimer_App_Instance_Mutex_Unique"
-app_mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-
-if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-    hwnd = user32.FindWindowW(None, "MTimer")
-    if hwnd:
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        user32.SetForegroundWindow(hwnd)
-    sys.exit(0)
-
-
-# ============================================================
 # Application Entry Point
 # ============================================================
 
-myappid = "mycompany.mtimer.app.1.0"
-ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+def main():
+    MUTEX_NAME = "MTimer_App_Instance_Mutex_Unique"
+    app_mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
 
-app = QApplication(sys.argv)
-app.setApplicationName("MTimer")
-app.setApplicationDisplayName("MTimer")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        hwnd = user32.FindWindowW(None, "MTimer")
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+        sys.exit(0)
 
-if ICON_PATH.exists():
-    app.setWindowIcon(QIcon(str(ICON_PATH)))
+    myappid = "mycompany.mtimer.app.1.0"
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
-window = MTimer()
-window.show()
-window.keep_inside_work_area()
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("MTimer")
+    app.setApplicationDisplayName("MTimer")
 
+    if ICON_PATH.exists():
+        app.setWindowIcon(QIcon(str(ICON_PATH)))
 
-# ============================================================
-# Topmost Enforcement
-# ============================================================
+    window = MTimer()
+    window.show()
+    window.keep_inside_work_area()
 
-def force_topmost():
-    try:
-        hwnd = int(window.winId())
-        user32.SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-
-        if window.note_visible:
-            note_hwnd = int(window.note_window.winId())
+    def force_topmost():
+        try:
+            hwnd = int(window.winId())
             user32.SetWindowPos(
-                note_hwnd,
+                hwnd,
                 HWND_TOPMOST,
                 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
-    except Exception:
-        pass
+
+            if window.note_visible:
+                note_hwnd = int(window.note_window.winId())
+                user32.SetWindowPos(
+                    note_hwnd,
+                    HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+
+            if window.mode_popup.isVisible():
+                popup_hwnd = int(window.mode_popup.winId())
+                user32.SetWindowPos(
+                    popup_hwnd,
+                    HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+        except Exception:
+            pass
+
+    force_topmost()
+
+    topmost_timer = QTimer(window)
+    topmost_timer.setInterval(1000)
+    topmost_timer.timeout.connect(force_topmost)
+    topmost_timer.start()
+
+    exit_code = app.exec()
+
+    if app_mutex:
+        kernel32.CloseHandle(app_mutex)
+
+    sys.exit(exit_code)
 
 
-force_topmost()
-
-topmost_timer = QTimer()
-topmost_timer.setInterval(1000)
-topmost_timer.timeout.connect(force_topmost)
-topmost_timer.start()
-
-
-# ============================================================
-# Execution & Clean Shutdown
-# ============================================================
-
-exit_code = app.exec()
-
-if app_mutex:
-    kernel32.CloseHandle(app_mutex)
-
-sys.exit(exit_code)
+if __name__ == "__main__":
+    main()
