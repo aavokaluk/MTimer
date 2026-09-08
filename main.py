@@ -337,7 +337,7 @@ class ModePopup(QWidget):
         if self.owner is None:
             return
         timer_geometry = self.owner.frameGeometry()
-        x = timer_geometry.center().x() - self.width() // 2 - 10
+        x = timer_geometry.center().x() - self.width() // 2
         y = timer_geometry.top() - self.height() - 4
         self.move(x, y)
 
@@ -1432,37 +1432,36 @@ class MTimer(QWidget):
         self.stop_button.move(width - 30, center_y - self.stop_button.height() // 2)
         self.close_button.move(width - 23, 0)
 
-        CENTER_OFFSET = 10
         DIGIT_Y = 12  # Единая строго зафиксированная базовая линия цифр (поднята для зазора с кнопками +/-)
 
-        # 2. Top Bar: Кнопка-шеврон (по центру верхнего яруса)
+        # 2. Top Bar: Кнопка-шеврон (строго по математическому центру капсулы)
         chevron_w = self.chevron_btn.width()
-        chevron_x = (width - chevron_w) // 2 - CENTER_OFFSET
+        chevron_x = (width - chevron_w) // 2
         self.chevron_btn.move(chevron_x, 1)
 
-        # 3. Цифры времени (Zero-Jump: Y всегда строго 15 во всех трех режимах!)
+        # 3. Цифры времени и элементы управления (Строго по центру капсулы)
         if self.active_mode == MODE_TIMER:
             self.time_label.adjustSize()
-            lbl_x = (width - self.time_label.width()) // 2 - CENTER_OFFSET
+            lbl_x = (width - self.time_label.width()) // 2
             self.time_label.move(lbl_x, DIGIT_Y)
-            self.time_edit.move((width - self.time_edit.width()) // 2 - CENTER_OFFSET, DIGIT_Y - 1)
+            self.time_edit.move((width - self.time_edit.width()) // 2, DIGIT_Y - 1)
 
-            # Кнопки '-' и '+' (нижний ярус, Y=28)
+            # Кнопки '-' и '+' (нижний ярус, Y=28, строго по центру капсулы)
             btn_y = 28
             spacing = 6
             total_btns_w = self.sub_button.width() + spacing + self.add_button.width()
-            start_btns_x = (width - total_btns_w) // 2 - CENTER_OFFSET
+            start_btns_x = (width - total_btns_w) // 2
             self.sub_button.move(start_btns_x, btn_y)
             self.add_button.move(start_btns_x + self.sub_button.width() + spacing, btn_y)
 
         elif self.active_mode == MODE_STOPWATCH:
             self.sw_label.adjustSize()
-            lbl_x = (width - self.sw_label.width()) // 2 - CENTER_OFFSET
+            lbl_x = (width - self.sw_label.width()) // 2
             self.sw_label.move(lbl_x, DIGIT_Y)
 
         elif self.active_mode == MODE_CLOCK:
             self.clock_label.adjustSize()
-            lbl_x = (width - self.clock_label.width()) // 2 - CENTER_OFFSET
+            lbl_x = (width - self.clock_label.width()) // 2
             self.clock_label.move(lbl_x, DIGIT_Y)
 
     # ========================================================
