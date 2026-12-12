@@ -24,6 +24,9 @@ from PySide6.QtGui import (
     QIcon,
     QFontMetrics,
     QPainterPath,
+    QTextLayout,
+    QTextOption,
+    QTextCursor,
 )
 from PySide6.QtMultimedia import QSoundEffect
 from PySide6.QtWidgets import (
@@ -33,6 +36,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QLineEdit,
+    QTextEdit,
     QDialog,
     QVBoxLayout,
     QCheckBox,
@@ -94,9 +98,10 @@ TIMER_WIDTH = 150
 TIMER_HEIGHT = 42
 
 NOTE_MIN_WIDTH = 80
-NOTE_MAX_WIDTH = 350
-NOTE_HEIGHT = 30
-NOTE_MAX_LENGTH = 38
+NOTE_MAX_WIDTH = TIMER_WIDTH
+NOTE_HEIGHT = 24
+NOTE_HEIGHT_2LINE = 38
+NOTE_MAX_LENGTH = 36
 
 MODE_TIMER = 0
 MODE_STOPWATCH = 1
@@ -561,8 +566,489 @@ class ActionButton(QPushButton):
 
 
 # ============================================================
+# Note Button (Векторная иконка square-pen)
+# ============================================================
+
+class NoteButton(QPushButton):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(18, 18)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Note")
+        self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        if not self.isEnabled():
+            color = QColor(120, 125, 130, 100)
+        elif self.isDown():
+            color = QColor(255, 255, 255, 255)
+        elif self.underMouse():
+            color = QColor(255, 255, 255, 255)
+        else:
+            color = QColor(200, 208, 216, 195)
+
+        painter.save()
+        # Масштабируем viewBox 24x24 в область 14x14 по центру кнопки 18x18
+        painter.translate(2.0, 2.0)
+        painter.scale(14.0 / 24.0, 14.0 / 24.0)
+        painter.setPen(QPen(color, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+
+        # Квадрат со скруглёнными углами (M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7)
+        box = QPainterPath()
+        box.moveTo(12.0, 3.0)
+        box.lineTo(5.0, 3.0)
+        box.arcTo(3.0, 3.0, 4.0, 4.0, 90.0, 90.0)
+        box.lineTo(3.0, 19.0)
+        box.arcTo(3.0, 17.0, 4.0, 4.0, 180.0, 90.0)
+        box.lineTo(19.0, 21.0)
+        box.arcTo(17.0, 17.0, 4.0, 4.0, 270.0, 90.0)
+        box.lineTo(21.0, 12.0)
+        painter.drawPath(box)
+
+        # Карандаш (square-pen)
+        pen_path = QPainterPath()
+        pen_path.moveTo(18.375, 2.625)
+        pen_path.quadTo(21.375, 2.625, 21.375, 5.625)
+        pen_path.lineTo(12.362, 14.639)
+        pen_path.quadTo(11.95, 15.02, 11.509, 15.144)
+        pen_path.lineTo(8.636, 15.984)
+        pen_path.quadTo(8.0, 16.0, 8.016, 15.364)
+        pen_path.lineTo(8.856, 12.491)
+        pen_path.quadTo(8.98, 12.05, 9.362, 11.639)
+        pen_path.closeSubpath()
+        painter.drawPath(pen_path)
+
+        painter.restore()
+
+
+# ============================================================
+# Time Drum Editor (ЧЧ : ММ : СС)
+# ============================================================
+
+class TimeDrumSegment(QLineEdit):
+    confirm_requested = Signal()
+    cancel_requested = Signal()
+    value_changed = Signal(int)
+
+    def __init__(self, max_val: int, is_minutes: bool = False, parent=None):
+        super().__init__(parent)
+        self.max_val = max_val
+        self.is_minutes = is_minutes
+        self.prev_segment = None
+        self.next_segment = None
+
+        self.setMaxLength(2)
+        self.setAlignment(Qt.AlignCenter)
+        self.setTextMargins(0, 0, 0, 0)
+        self.setFixedSize(18, 16)
+        self.setText("00")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("""
+            QLineEdit {
+                color: #F0F2F4;
+                font-size: 10px;
+                font-weight: 700;
+                background-color: rgba(255, 255, 255, 0.08);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 4px;
+                padding: 0px;
+                margin: 0px;
+                selection-background-color: rgba(130, 170, 255, 0.28);
+            }
+            QLineEdit:hover {
+                background-color: rgba(255, 255, 255, 0.12);
+                border: 1px solid rgba(130, 170, 255, 0.35);
+            }
+            QLineEdit:focus {
+                background-color: rgba(255, 255, 255, 0.08);
+                border: 1px solid rgba(130, 170, 255, 0.45);
+            }
+        """)
+        self.textChanged.connect(self._on_text_changed)
+
+    def _on_text_changed(self, _text: str):
+        self.value_changed.emit(self.get_value())
+
+    def get_value(self) -> int:
+        txt = self.text().strip()
+        if not txt.isdigit():
+            return 0
+        return max(0, min(self.max_val, int(txt)))
+
+    def set_value(self, val: int):
+        clamped = val % (self.max_val + 1)
+        self.setText(f"{clamped:02d}")
+        self.value_changed.emit(clamped)
+
+    def step_value(self, delta_steps: int, shift_held: bool = False):
+        step = 5 if (self.is_minutes and shift_held) else 1
+        new_val = (self.get_value() + delta_steps * step) % (self.max_val + 1)
+        self.set_value(new_val)
+        self.selectAll()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        QTimer.singleShot(0, self.selectAll)
+
+    def focusOutEvent(self, event):
+        self.set_value(self.get_value())
+        super().focusOutEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        direction = 1 if delta > 0 else -1
+        shift_held = bool(event.modifiers() & Qt.ShiftModifier)
+        self.step_value(direction, shift_held=shift_held)
+        event.accept()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self.set_value(self.get_value())
+            self.confirm_requested.emit()
+            event.accept()
+            return
+
+        if key == Qt.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+
+        if key == Qt.Key_Up:
+            step = 5 if (self.is_minutes and (event.modifiers() & Qt.ShiftModifier)) else 1
+            self.set_value((self.get_value() + step) % (self.max_val + 1))
+            self.selectAll()
+            event.accept()
+            return
+
+        if key == Qt.Key_Down:
+            step = 5 if (self.is_minutes and (event.modifiers() & Qt.ShiftModifier)) else 1
+            self.set_value((self.get_value() - step) % (self.max_val + 1))
+            self.selectAll()
+            event.accept()
+            return
+
+        if key == Qt.Key_Left:
+            if (self.cursorPosition() == 0 or self.hasSelectedText()) and self.prev_segment is not None:
+                self.prev_segment.setFocus()
+                self.prev_segment.selectAll()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
+
+        if key == Qt.Key_Right:
+            if (self.cursorPosition() == len(self.text()) or self.hasSelectedText()) and self.next_segment is not None:
+                self.next_segment.setFocus()
+                self.next_segment.selectAll()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
+
+        if key == Qt.Key_Backspace:
+            if not self.text() and self.prev_segment is not None:
+                self.prev_segment.setFocus()
+                self.prev_segment.selectAll()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
+
+        if key in (Qt.Key_Delete, Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Home, Qt.Key_End):
+            super().keyPressEvent(event)
+            return
+
+        text = event.text()
+        if text and text.isdigit():
+            super().keyPressEvent(event)
+            current = self.text()
+            if len(current) == 2 and current.isdigit():
+                clamped = min(self.max_val, int(current))
+                self.setText(f"{clamped:02d}")
+                if self.next_segment is not None:
+                    self.next_segment.setFocus()
+                    self.next_segment.selectAll()
+            return
+
+        event.ignore()
+
+
+class _DrumNeighborLabel(QLabel):
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(18, 10)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("""
+            QLabel {
+                color: rgba(255, 255, 255, 0.30);
+                font-size: 8px;
+                font-weight: 600;
+                background: transparent;
+                padding: 0px;
+                margin: 0px;
+            }
+            QLabel:hover {
+                color: rgba(255, 255, 255, 0.55);
+            }
+        """)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class TimeDrumColumn(QWidget):
+    def __init__(self, max_val: int, is_minutes: bool = False, parent=None):
+        super().__init__(parent)
+        self.max_val = max_val
+        self.setFixedSize(18, 36)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.prev_label = _DrumNeighborLabel(self)
+        self.edit = TimeDrumSegment(max_val, is_minutes=is_minutes, parent=self)
+        self.next_label = _DrumNeighborLabel(self)
+
+        layout.addWidget(self.prev_label)
+        layout.addWidget(self.edit)
+        layout.addWidget(self.next_label)
+
+        self.edit.value_changed.connect(self.sync_neighbors)
+        self.prev_label.clicked.connect(self._on_prev_clicked)
+        self.next_label.clicked.connect(self._on_next_clicked)
+        self.sync_neighbors(0)
+
+    def sync_neighbors(self, current_val: int):
+        mod = self.max_val + 1
+        prev_val = (current_val - 1) % mod
+        next_val = (current_val + 1) % mod
+        self.prev_label.setText(f"{prev_val:02d}")
+        self.next_label.setText(f"{next_val:02d}")
+
+    def _on_prev_clicked(self):
+        self.edit.step_value(-1)
+        self.edit.setFocus()
+
+    def _on_next_clicked(self):
+        self.edit.step_value(1)
+        self.edit.setFocus()
+
+    def wheelEvent(self, event):
+        self.edit.wheelEvent(event)
+
+
+class TimeDrumEditor(QWidget):
+    confirm_requested = Signal()
+    cancel_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(58, 36)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.hh_col = TimeDrumColumn(99, is_minutes=False, parent=self)
+        self.mm_col = TimeDrumColumn(59, is_minutes=True, parent=self)
+        self.ss_col = TimeDrumColumn(59, is_minutes=False, parent=self)
+
+        self.hh_edit = self.hh_col.edit
+        self.mm_edit = self.mm_col.edit
+        self.ss_edit = self.ss_col.edit
+
+        self.hh_edit.next_segment = self.mm_edit
+        self.mm_edit.prev_segment = self.hh_edit
+        self.mm_edit.next_segment = self.ss_edit
+        self.ss_edit.prev_segment = self.mm_edit
+
+        colon_style = """
+            QLabel {
+                color: rgba(240, 242, 244, 175);
+                font-size: 10px;
+                font-weight: 700;
+                background: transparent;
+                padding: 0px;
+                margin: 0px;
+            }
+        """
+        colon1 = QLabel(":", self)
+        colon1.setFixedSize(2, 36)
+        colon1.setAlignment(Qt.AlignCenter)
+        colon1.setStyleSheet(colon_style)
+
+        colon2 = QLabel(":", self)
+        colon2.setFixedSize(2, 36)
+        colon2.setAlignment(Qt.AlignCenter)
+        colon2.setStyleSheet(colon_style)
+
+        layout.addWidget(self.hh_col)
+        layout.addWidget(colon1)
+        layout.addWidget(self.mm_col)
+        layout.addWidget(colon2)
+        layout.addWidget(self.ss_col)
+
+        for seg in (self.hh_edit, self.mm_edit, self.ss_edit):
+            seg.confirm_requested.connect(self.confirm_requested.emit)
+            seg.cancel_requested.connect(self.cancel_requested.emit)
+
+    def set_hms(self, hh: int, mm: int, ss: int):
+        self.hh_edit.set_value(min(99, max(0, hh)))
+        self.mm_edit.set_value(min(59, max(0, mm)))
+        self.ss_edit.set_value(min(59, max(0, ss)))
+
+    def get_hms(self) -> tuple[int, int, int]:
+        return (
+            self.hh_edit.get_value(),
+            self.mm_edit.get_value(),
+            self.ss_edit.get_value(),
+        )
+
+    def focus_first(self):
+        self.hh_edit.setFocus()
+        self.hh_edit.selectAll()
+
+    def wheelEvent(self, event):
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.confirm_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+# ============================================================
 # Окно заметки
 # ============================================================
+
+class _NoteTextEdit(QTextEdit):
+    returnPressed = Signal()
+    escapePressed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._enforcing = False
+        self.setFrameStyle(QFrame.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setAcceptRichText(False)
+        self.setTabChangesFocus(False)
+        self.setPlaceholderText("Note...")
+        self.document().setDocumentMargin(0)
+        self.setAlignment(Qt.AlignCenter)
+        self.setStyleSheet("""
+            QTextEdit {
+                color: rgba(240, 242, 244, 255);
+                background: transparent;
+                border: none;
+                outline: none;
+                padding: 0px;
+                margin: 0px;
+                font-size: 12px;
+                font-weight: 700;
+                selection-background-color: #4A535C;
+            }
+            QTextEdit:focus {
+                border: none;
+                outline: none;
+            }
+        """)
+        self.textChanged.connect(self._enforce_limits)
+
+    def _enforce_limits(self):
+        if self._enforcing:
+            return
+        raw = self.toPlainText()
+        cleaned = raw.replace("\r", " ").replace("\n", " ")
+        if len(cleaned) > NOTE_MAX_LENGTH:
+            cleaned = cleaned[:NOTE_MAX_LENGTH]
+        if cleaned != raw:
+            self._enforcing = True
+            cursor = self.textCursor()
+            pos = min(cursor.position(), len(cleaned))
+            self.setPlainText(cleaned)
+            self._apply_center_alignment()
+            cursor = self.textCursor()
+            cursor.setPosition(pos)
+            self.setTextCursor(cursor)
+            self._enforcing = False
+
+    def _apply_center_alignment(self):
+        block_fmt = self.textCursor().blockFormat()
+        block_fmt.setAlignment(Qt.AlignCenter)
+        cursor = self.textCursor()
+        cursor.select(QTextCursor.Document)
+        cursor.setBlockFormat(block_fmt)
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str):
+        cleaned = (text or "").replace("\r", " ").replace("\n", " ")[:NOTE_MAX_LENGTH]
+        self._enforcing = True
+        self.setPlainText(cleaned)
+        self._apply_center_alignment()
+        self.moveCursor(QTextCursor.End)
+        self._enforcing = False
+
+    def cursorPosition(self) -> int:
+        return self.textCursor().position()
+
+    def setCursorPosition(self, pos: int):
+        cursor = self.textCursor()
+        pos = max(0, min(pos, len(self.toPlainText())))
+        cursor.setPosition(pos)
+        self.setTextCursor(cursor)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            if not (event.modifiers() & Qt.ShiftModifier):
+                self.returnPressed.emit()
+            event.accept()
+            return
+        if key == Qt.Key_Escape:
+            self.escapePressed.emit()
+            event.accept()
+            return
+        # Блокируем ввод новых символов сверх лимита 36 (кроме замены выделения и управляющих клавиш)
+        if (
+            event.text()
+            and event.text().isprintable()
+            and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier))
+            and not self.textCursor().hasSelection()
+            and len(self.toPlainText()) >= NOTE_MAX_LENGTH
+        ):
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
 
 class NoteWindow(QWidget):
     def __init__(self, owner):
@@ -578,30 +1064,31 @@ class NoteWindow(QWidget):
         if ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(ICON_PATH)))
 
-        self.editor = QLineEdit(self)
-        self.editor.setPlaceholderText("Note...")
-        self.editor.setMaxLength(NOTE_MAX_LENGTH)
-        self.editor.setAlignment(Qt.AlignCenter | Qt.AlignVCenter)
-        self.editor.setStyleSheet("""
-            QLineEdit {
+        self.editor = _NoteTextEdit(self)
+
+        self.display_label = QLabel(self)
+        self.display_label.setAlignment(Qt.AlignCenter)
+        self.display_label.setWordWrap(False)
+        self.display_label.setStyleSheet("""
+            QLabel {
                 color: rgba(240, 242, 244, 255);
                 background: transparent;
                 border: none;
                 padding: 0px 10px;
                 font-size: 12px;
                 font-weight: 700;
-                selection-background-color: #4A535C;
-            }
-            QLineEdit:focus {
-                border: none;
             }
         """)
+        self.display_label.hide()
 
         self.editor.returnPressed.connect(self.finish_editing)
+        self.editor.escapePressed.connect(self.cancel_editing)
         self.editor.textChanged.connect(self.update_note_size)
 
         self.installEventFilter(self)
         self.editor.installEventFilter(self)
+        self.editor.viewport().installEventFilter(self)
+        self.display_label.installEventFilter(self)
 
         self.update_note_size()
         self.hide()
@@ -615,29 +1102,99 @@ class NoteWindow(QWidget):
     def update_opacity(self):
         alpha_factor = self.get_opacity_alpha() / 255.0
         self.editor.setStyleSheet(f"""
-            QLineEdit {{
+            QTextEdit {{
                 background: transparent;
                 border: none;
-                font-weight: bold;
+                outline: none;
+                padding: 0px;
+                margin: 0px;
+                font-size: 12px;
+                font-weight: 700;
+                selection-background-color: #4A535C;
+                color: rgba(255, 255, 255, {alpha_factor:.2f});
+            }}
+            QTextEdit:focus {{
+                border: none;
+                outline: none;
+            }}
+        """)
+        self.display_label.setStyleSheet(f"""
+            QLabel {{
+                background: transparent;
+                border: none;
+                padding: 0px 10px;
+                font-size: 12px;
+                font-weight: 700;
                 color: rgba(255, 255, 255, {alpha_factor:.2f});
             }}
         """)
         self.update()
         self.editor.update()
+        self.display_label.update()
+
+    def _compute_wrapped_note(self, text: str) -> tuple[str, int, int]:
+        """Рассчитывает перенос (максимум 2 строки, WrapAtWordBoundaryOrAnywhere), многоточие и габариты"""
+        font_metrics = QFontMetrics(self.display_label.font())
+        side_padding = 24  # 10px * 2 + 4px внутр. поля
+        avail_max_text_w = max(40, NOTE_MAX_WIDTH - side_padding)
+
+        if not text:
+            text_w = font_metrics.horizontalAdvance(self.editor.placeholderText())
+            box_w = max(NOTE_MIN_WIDTH, min(NOTE_MAX_WIDTH, text_w + side_padding + 4))
+            return "", box_w, NOTE_HEIGHT
+
+        layout = QTextLayout(text, self.display_label.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        option.setAlignment(Qt.AlignCenter)
+        layout.setTextOption(option)
+
+        lines = []
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(avail_max_text_w)
+            lines.append(line)
+        layout.endLayout()
+
+        if len(lines) <= 1:
+            natural_w = int(lines[0].naturalTextWidth() + 0.999) if lines else 0
+            box_w = max(NOTE_MIN_WIDTH, min(NOTE_MAX_WIDTH, natural_w + side_padding + 4))
+            return text, box_w, NOTE_HEIGHT
+
+        line1 = text[lines[0].textStart() : lines[0].textStart() + lines[0].textLength()].rstrip()
+        rest = text[lines[1].textStart():].lstrip()
+        if len(lines) == 2:
+            wrapped = f"{line1}\n{rest}"
+        else:
+            line2_elided = font_metrics.elidedText(rest, Qt.ElideRight, avail_max_text_w)
+            wrapped = f"{line1}\n{line2_elided}"
+
+        return wrapped, NOTE_MAX_WIDTH, NOTE_HEIGHT_2LINE
 
     def update_note_size(self):
         text = self.editor.text()
-        display_text = text if text else self.editor.placeholderText()
-        font_metrics = QFontMetrics(self.editor.font())
-        text_width = font_metrics.horizontalAdvance(display_text)
+        is_editing = bool(self.owner is not None and self.owner.note_editing)
 
-        new_width = max(NOTE_MIN_WIDTH, min(NOTE_MAX_WIDTH, text_width + 34))
-        self.setFixedSize(new_width, NOTE_HEIGHT)
-        self.editor.setGeometry(4, 3, self.width() - 8, NOTE_HEIGHT - 6)
-
-        cursor_pos = self.editor.cursorPosition()
-        self.editor.setCursorPosition(0)
-        self.editor.setCursorPosition(cursor_pos)
+        if is_editing:
+            wrapped_text, new_width, new_height = self._compute_wrapped_note(text)
+            self.setFixedSize(new_width, new_height)
+            self.editor.setGeometry(12, 3, self.width() - 24, new_height - 6)
+            self.editor.show()
+            self.display_label.hide()
+            self.setToolTip("")
+        else:
+            clean_text = text.strip()
+            wrapped_text, new_width, new_height = self._compute_wrapped_note(clean_text)
+            self.setFixedSize(new_width, new_height)
+            self.display_label.setText(wrapped_text)
+            self.display_label.setGeometry(2, 2, self.width() - 4, new_height - 4)
+            self.display_label.setToolTip(clean_text)
+            self.setToolTip(clean_text)
+            self.editor.hide()
+            self.display_label.show()
 
         if self.isVisible():
             self.update_position()
@@ -647,7 +1204,7 @@ class NoteWindow(QWidget):
             return
         timer_geometry = self.owner.frameGeometry()
         x = timer_geometry.center().x() - self.width() // 2
-        y = timer_geometry.center().y() - self.height() // 2 - 35
+        y = timer_geometry.top() - self.height() - 1
         self.move(x, y)
 
     def show_note(self):
@@ -662,6 +1219,9 @@ class NoteWindow(QWidget):
     def start_editing(self):
         if not self.isVisible():
             return
+        if self.owner is not None:
+            self.owner.note_editing = True
+        self.update_note_size()
         self.activateWindow()
         self.editor.setFocus()
         self.editor.setCursorPosition(len(self.editor.text()))
@@ -669,13 +1229,27 @@ class NoteWindow(QWidget):
     def finish_editing(self):
         if self.owner is None:
             return
-        text = self.editor.text().strip()
+        text = self.editor.text().strip()[:NOTE_MAX_LENGTH]
+        if text != self.editor.text():
+            self.editor.setText(text)
         self.owner.note_text = text
         self.owner.note_editing = False
         self.editor.clearFocus()
         self.update_note_size()
 
         if not text:
+            QTimer.singleShot(0, self.owner.hide_note)
+
+    def cancel_editing(self):
+        if self.owner is None:
+            return
+        prev_text = (self.owner.note_text or "")[:NOTE_MAX_LENGTH]
+        self.editor.setText(prev_text)
+        self.owner.note_editing = False
+        self.editor.clearFocus()
+        self.update_note_size()
+
+        if not prev_text.strip():
             QTimer.singleShot(0, self.owner.hide_note)
 
     def hide_note(self):
@@ -689,7 +1263,10 @@ class NoteWindow(QWidget):
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.MouseButtonPress:
-            if obj is self.editor:
+            if obj is self.display_label:
+                self.start_editing()
+                return True
+            if obj is self.editor or obj is self.editor.viewport():
                 if self.owner is not None:
                     self.owner.note_editing = True
                 self.editor.setFocus()
@@ -703,7 +1280,7 @@ class NoteWindow(QWidget):
                 elif not self.owner.note_text.strip():
                     QTimer.singleShot(0, self.owner.hide_note)
         elif event.type() == QEvent.FocusOut:
-            if obj is self.editor and self.owner is not None and self.owner.note_editing:
+            if (obj is self.editor or obj is self.editor.viewport()) and self.owner is not None and self.owner.note_editing:
                 QTimer.singleShot(0, self.finish_editing)
 
         return super().eventFilter(obj, event)
@@ -726,6 +1303,21 @@ class NoteWindow(QWidget):
                 self.update_position()
             event.accept()
 
+    @staticmethod
+    def _build_rounded_path(x: float, y: float, w: float, h: float, r_top: float, r_bottom: float) -> QPainterPath:
+        path = QPainterPath()
+        path.moveTo(x + r_top, y)
+        path.lineTo(x + w - r_top, y)
+        path.quadTo(x + w, y, x + w, y + r_top)
+        path.lineTo(x + w, y + h - r_bottom)
+        path.quadTo(x + w, y + h, x + w - r_bottom, y + h)
+        path.lineTo(x + r_bottom, y + h)
+        path.quadTo(x, y + h, x, y + h - r_bottom)
+        path.lineTo(x, y + r_top)
+        path.quadTo(x, y, x + r_top, y)
+        path.closeSubpath()
+        return path
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -735,12 +1327,12 @@ class NoteWindow(QWidget):
             shadow_alpha = int((18 - i * 4) * alpha / 255)
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QColor(0, 0, 0, max(shadow_alpha, 2)))
-            painter.drawRoundedRect(i, i, self.width() - 1 - i * 2, self.height() - 1 - i * 2, 14, 14)
+            painter.drawRoundedRect(i, i, self.width() - 1 - i * 2, self.height() - 1 - i * 2, 5, 5)
 
         painter.setBrush(QColor(21, 25, 30, alpha))
         border_alpha = int(255 * alpha / 255)
         painter.setPen(QColor(60, 67, 75, border_alpha))
-        painter.drawRoundedRect(1, 1, self.width() - 3, self.height() - 3, 14, 14)
+        painter.drawRoundedRect(1, 1, self.width() - 3, self.height() - 3, 5, 5)
 
 
 # ============================================================
@@ -948,14 +1540,16 @@ class MTimer(QWidget):
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.radius = 14
+        self.radius = 6
         self.drag_position = None
 
         self.setFixedSize(TIMER_WIDTH, TIMER_HEIGHT)
 
         # ------------------ Режим Таймера (Mode 0) ------------------
         self.editing = False
-        self.remaining_seconds = self.minutes * 60
+        self.configured_seconds = self.minutes * 60
+        self.old_configured_seconds = self.configured_seconds
+        self.remaining_seconds = self.configured_seconds
         self.running = False
         self.paused = False
         self.finished = False
@@ -1032,27 +1626,15 @@ class MTimer(QWidget):
             }
         """
 
-        # Таймер: Лейбл и Поле ввода
+        # Таймер: Лейбл и Поле ввода (барабаны ЧЧ : ММ : СС)
         self.time_label = QLabel(self)
         self.time_label.setStyleSheet(DIGIT_STYLE)
         self.time_label.setFixedHeight(15)
 
-        self.time_edit = QLineEdit(self)
-        self.time_edit.setAlignment(Qt.AlignCenter)
-        self.time_edit.setPlaceholderText("min")
-        self.time_edit.setStyleSheet("""
-            QLineEdit {
-                color: #F0F2F4;
-                font-size: 13px;
-                font-weight: 700;
-                background: transparent;
-                border: none;
-                padding: 0px;
-            }
-        """)
-        self.time_edit.setFixedSize(54, 15)
+        self.time_edit = TimeDrumEditor(self)
         self.time_edit.hide()
-        self.time_edit.returnPressed.connect(self.confirm_edit)
+        self.time_edit.confirm_requested.connect(self.confirm_edit)
+        self.time_edit.cancel_requested.connect(self.cancel_edit)
 
         # Quick Adjust Buttons: '-' и '+' (Нижний ярус)
         quick_btn_style = """
@@ -1108,24 +1690,7 @@ class MTimer(QWidget):
 
         # 3. Боковые элементы
         # Note button (слева во всех режимах)
-        self.note_button = QPushButton("📄", self)
-        self.note_button.setFixedSize(18, 18)
-        self.note_button.setToolTip("Note")
-        self.note_button.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                border: none;
-                color: rgba(220, 225, 230, 190);
-                font-size: 12px;
-                padding: 0px;
-            }
-            QPushButton:hover {
-                color: rgba(255, 255, 255, 255);
-            }
-            QPushButton:pressed {
-                color: white;
-            }
-        """)
+        self.note_button = NoteButton(self)
         self.note_button.clicked.connect(self.toggle_note)
 
         # Action button (Play / Pause / Confirm)
@@ -1159,15 +1724,16 @@ class MTimer(QWidget):
 
         # Close button
         self.close_button = QPushButton("×", self)
-        self.close_button.setFixedSize(18, 18)
+        self.close_button.setFixedSize(10, 10)
         self.close_button.setStyleSheet("""
             QPushButton {
                 background: transparent;
                 border: none;
                 color: rgba(180, 185, 190, 150);
-                font-size: 15px;
+                font-size: 12px;
                 font-weight: normal;
                 padding: 0px;
+                margin: 0px;
             }
             QPushButton:hover {
                 color: rgba(240, 240, 240, 230);
@@ -1287,7 +1853,7 @@ class MTimer(QWidget):
 
     def wheelEvent(self, event):
         """Прокрутка колесика мыши над виджетом переключает режимы 0 ↔ 1 ↔ 2"""
-        if self.is_mode_switch_locked():
+        if self.editing or self.is_mode_switch_locked():
             event.ignore()
             return
 
@@ -1337,7 +1903,8 @@ class MTimer(QWidget):
 
         new_minutes = max(1, self.minutes + step)
         self.minutes = new_minutes
-        self.remaining_seconds = self.minutes * 60
+        self.configured_seconds = self.minutes * 60
+        self.remaining_seconds = self.configured_seconds
         self.config["minutes"] = self.minutes
 
         self.update_time_display()
@@ -1424,27 +1991,32 @@ class MTimer(QWidget):
 
     def update_layout(self):
         width = TIMER_WIDTH
-        center_y = TIMER_HEIGHT // 2
+        height = self.height()
+        center_y = height // 2
 
         # 1. Боковые кнопки (всегда на одном месте)
         self.note_button.move(6, center_y - self.note_button.height() // 2)
         self.action_button.move(width - 46, center_y - self.action_button.height() // 2)
         self.stop_button.move(width - 30, center_y - self.stop_button.height() // 2)
-        self.close_button.move(width - 23, 0)
+        self.close_button.move(width - self.close_button.width() - 4, 3)
+        self.close_button.raise_()
 
         DIGIT_Y = 12  # Единая строго зафиксированная базовая линия цифр (поднята для зазора с кнопками +/-)
 
-        # 2. Top Bar: Кнопка-шеврон (строго по математическому центру капсулы)
+        # 2. Top Bar: Кнопка-шеврон (строго по математическому центру плашки)
         chevron_w = self.chevron_btn.width()
         chevron_x = (width - chevron_w) // 2
         self.chevron_btn.move(chevron_x, 1)
 
-        # 3. Цифры времени и элементы управления (Строго по центру капсулы)
+        # 3. Цифры времени и элементы управления (Строго по центру плашки)
         if self.active_mode == MODE_TIMER:
             self.time_label.adjustSize()
             lbl_x = (width - self.time_label.width()) // 2
             self.time_label.move(lbl_x, DIGIT_Y)
-            self.time_edit.move((width - self.time_edit.width()) // 2, DIGIT_Y - 1)
+            self.time_edit.move(
+                (width - self.time_edit.width()) // 2,
+                (height - self.time_edit.height()) // 2,
+            )
 
             # Кнопки '-' и '+' (нижний ярус, Y=28, строго по центру капсулы)
             btn_y = 28
@@ -1562,7 +2134,7 @@ class MTimer(QWidget):
         self.running = False
         self.paused = False
         self.finished = False
-        self.remaining_seconds = self.minutes * 60
+        self.remaining_seconds = self.configured_seconds
 
         self.set_adjust_buttons_enabled(True)
         self.update_mode_tabs_state()
@@ -1582,7 +2154,7 @@ class MTimer(QWidget):
         self.running = False
         self.paused = False
         self.finished = False
-        self.remaining_seconds = self.minutes * 60
+        self.remaining_seconds = self.configured_seconds
 
         self.set_adjust_buttons_enabled(True)
         self.update_mode_tabs_state()
@@ -1640,14 +2212,15 @@ class MTimer(QWidget):
         self.update_layout()
 
     def update_time_display(self):
-        total_minutes = self.minutes
-        hours = total_minutes // 60
-        minutes = total_minutes % 60
+        total_seconds = self.remaining_seconds if hasattr(self, "remaining_seconds") else self.minutes * 60
+        hours = total_seconds // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
 
         if hours > 0:
-            text = f"{hours}:{minutes:02d}:00"
+            text = f"{hours}:{minutes:02d}:{seconds:02d}"
         else:
-            text = f"{minutes}:00"
+            text = f"{minutes}:{seconds:02d}"
 
         self.time_label.setText(text)
         self.update_layout()
@@ -1658,27 +2231,38 @@ class MTimer(QWidget):
         self.play_click()
         self.editing = True
         self.old_minutes = self.minutes
-        self.time_edit.setText(str(self.minutes))
+        self.old_configured_seconds = self.configured_seconds
+
+        total_seconds = max(0, self.remaining_seconds)
+        hh = total_seconds // 3600
+        mm = (total_seconds % 3600) // 60
+        ss = total_seconds % 60
+        self.time_edit.set_hms(hh, mm, ss)
+
         self.time_label.hide()
+        self.chevron_btn.hide()
+        self.sub_button.hide()
+        self.add_button.hide()
         self.time_edit.show()
 
         self.set_adjust_buttons_enabled(False)
 
         self.action_button.setPauseMode(False)
         self.action_button.setText("✓")
-        self.time_edit.setFocus()
-        self.time_edit.selectAll()
+        self.time_edit.focus_first()
         self.update_layout()
 
     def confirm_edit(self):
         if not self.editing:
             return
-        value = self.time_edit.text().strip()
-        if not value.isdigit() or int(value) <= 0:
+        hh, mm, ss = self.time_edit.get_hms()
+        total_seconds = hh * 3600 + mm * 60 + ss
+        if total_seconds <= 0:
             return
 
-        self.minutes = int(value)
-        self.remaining_seconds = self.minutes * 60
+        self.configured_seconds = total_seconds
+        self.remaining_seconds = total_seconds
+        self.minutes = max(1, (total_seconds + 59) // 60)
         self.running = False
         self.paused = False
         self.finished = False
@@ -1690,6 +2274,9 @@ class MTimer(QWidget):
 
         self.editing = False
         self.time_edit.hide()
+        self.chevron_btn.show()
+        self.sub_button.show()
+        self.add_button.show()
         self.time_label.show()
 
         self.set_adjust_buttons_enabled(True)
@@ -1701,6 +2288,27 @@ class MTimer(QWidget):
         self.stop_button.hide()
         self.close_button.setEnabled(True)
 
+        self.update_time_display()
+        self.update_layout()
+
+    def cancel_edit(self):
+        if not self.editing:
+            return
+        self.play_click()
+        self.minutes = self.old_minutes
+        self.configured_seconds = self.old_configured_seconds
+        self.remaining_seconds = self.old_configured_seconds
+        self.editing = False
+        self.time_edit.hide()
+        self.chevron_btn.show()
+        self.sub_button.show()
+        self.add_button.show()
+        self.time_label.show()
+        self.set_adjust_buttons_enabled(True)
+        self.action_button.setPauseMode(False)
+        self.action_button.setText("▶")
+        self.stop_button.setEnabled(True)
+        self.stop_button.hide()
         self.update_time_display()
         self.update_layout()
 
@@ -1790,20 +2398,10 @@ class MTimer(QWidget):
     def close_or_cancel(self):
         if self.is_mode_switch_locked():
             return
-        self.play_click()
         if self.editing:
-            self.minutes = self.old_minutes
-            self.time_edit.hide()
-            self.time_label.show()
-            self.editing = False
-            self.set_adjust_buttons_enabled(True)
-            self.action_button.setPauseMode(False)
-            self.action_button.setText("▶")
-            self.stop_button.setEnabled(True)
-            self.stop_button.hide()
-            self.update_time_display()
-            self.update_layout()
+            self.cancel_edit()
             return
+        self.play_click()
 
         self.stop_done_sound()
         self.timer.stop()
@@ -1813,6 +2411,18 @@ class MTimer(QWidget):
         self.hide_mode_popup()
         self.save_window_position(immediate=True)
         QApplication.quit()
+
+    def keyPressEvent(self, event):
+        if self.editing:
+            if event.key() == Qt.Key_Escape:
+                self.cancel_edit()
+                event.accept()
+                return
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self.confirm_edit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.LeftButton or self.active_mode != MODE_TIMER:
@@ -1975,18 +2585,29 @@ class MTimer(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
+        w = self.width()
+        h = self.height()
+
         # Shadow
         for i in range(4):
             alpha = 18 - i * 4
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QColor(0, 0, 0, max(alpha, 2)))
-            painter.drawRoundedRect(i, i, TIMER_WIDTH - 1 - i * 2, TIMER_HEIGHT - 1 - i * 2, self.radius, self.radius)
+            painter.drawRoundedRect(i, i, w - 1 - i * 2, h - 1 - i * 2, self.radius, self.radius)
 
         # Background
         painter.setBrush(QColor(21, 25, 30, 245))
-        # Border
+        # Outer border
         painter.setPen(QColor(60, 67, 75, 255))
-        painter.drawRoundedRect(1, 1, TIMER_WIDTH - 3, TIMER_HEIGHT - 3, self.radius, self.radius)
+        painter.drawRoundedRect(1, 1, w - 3, h - 3, self.radius, self.radius)
+
+        # Тонкая полупрозрачная внутренняя обводка (1px solid rgba(255, 255, 255, 0.12))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 31), 1.0))
+        painter.drawRoundedRect(
+            2, 2, w - 5, h - 5,
+            max(1, self.radius - 1), max(1, self.radius - 1)
+        )
 
 
 # ============================================================
